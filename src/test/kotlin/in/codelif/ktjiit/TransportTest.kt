@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.net.InetSocketAddress
 import java.time.Duration
 import java.time.Instant
@@ -60,16 +62,24 @@ class TransportTest {
         transport.post("/x", "tok", buildJsonObject { put("instituteid", "I1") }, encrypt)
     }
 
-    @Test
-    fun `success unwraps response and sends the portal headers`() {
+    @ParameterizedTest
+    @ValueSource(longs = [508, 86_908])
+    fun `success unwraps response and sends the portal headers`(offsetSeconds: Long) {
+        val offset = Duration.ofSeconds(offsetSeconds)
+        val requestTime = Instant.now().plus(offset)
+        transport = Transport(
+            "http://127.0.0.1:${server.address.port}/api",
+            PortalClock { requestTime },
+            retryDelaysMs = listOf(1, 1),
+        )
         reply = Reply(200, """{"status":{"responseStatus":"Success","errors":null},"response":{"a":1}}""", gzip = true)
         val r = post(encrypt = true)
         assertEquals("1", r.jsonObject["a"]!!.jsonPrimitive.content)
         assertEquals("Bearer tok", lastHeaders["authorization"])
-        val serverNow = Instant.now()
-        assertTrue((transport.clock.skew + Duration.ofSeconds(508)).abs() < Duration.ofSeconds(3))
-        assertEquals("""{"instituteid":"I1"}""", PortalCipher.decrypt(lastBody, serverNow))
-        assertTrue(PortalCipher.decrypt(lastHeaders["localname"]!!, serverNow).contains(dateSeq(serverNow)))
+        assertTrue((transport.clock.skew + offset).abs() < Duration.ofSeconds(3))
+        // the response corrects the clock, but the outgoing request used its original time
+        assertEquals("""{"instituteid":"I1"}""", PortalCipher.decrypt(lastBody, requestTime))
+        assertTrue(PortalCipher.decrypt(lastHeaders["localname"]!!, requestTime).contains(dateSeq(requestTime)))
     }
 
     @Test
