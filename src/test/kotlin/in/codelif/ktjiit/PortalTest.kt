@@ -5,6 +5,7 @@ import `in`.codelif.ktjiit.api.Portal
 import `in`.codelif.ktjiit.auth.Session
 import `in`.codelif.ktjiit.crypto.PortalCipher
 import `in`.codelif.ktjiit.http.PortalClock
+import `in`.codelif.ktjiit.http.PortalException
 import `in`.codelif.ktjiit.http.Transport
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import `in`.codelif.ktjiit.model.FeedbackEvent
 import `in`.codelif.ktjiit.model.Rating
+import `in`.codelif.ktjiit.model.Semester
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -24,6 +26,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import java.net.InetSocketAddress
 import java.time.Instant
 import java.time.LocalDate
@@ -36,7 +39,7 @@ class PortalTest {
     private val now = Instant.parse("2026-09-23T15:44:00Z")
 
     // path -> fixture, plus whether the portal expects the body encrypted
-    private val routes = mapOf(
+    private val routes = mutableMapOf(
         "/StudentClassAttendance/getstudentInforegistrationforattendence" to ("att_meta" to false),
         "/StudentClassAttendance/getstudentattendancedetail" to ("att_detail_2026ODDSEM" to false),
         "/StudentClassAttendance/getstudentsubjectpersentage" to ("daily_26B16CS315" to false),
@@ -64,6 +67,8 @@ class PortalTest {
         "/feedbackformcontroller/savedatalist" to ("fb_save" to false),
     )
     private val seen = HashMap<String, JsonObject>()
+    private val replies = HashMap<String, Pair<Int, String>>()
+    private val noData = 417 to """{"status":{"responseStatus":"Failure","errors":["NO DATA FOUND"]}}"""
 
     @BeforeEach
     fun start() {
@@ -75,9 +80,10 @@ class PortalTest {
             // the client adopts the real Date header after the first call, so either day's key is fair
             val json = if (encrypted) runCatching { PortalCipher.decrypt(body, now) }.getOrElse { PortalCipher.decrypt(body, Instant.now()) } else body
             seen[path] = Json.parseToJsonElement(json).jsonObject
-            val out = javaClass.getResourceAsStream("/responses/$fixture.json")!!.readBytes()
+            val reply = replies[path]
+            val out = reply?.second?.toByteArray() ?: javaClass.getResourceAsStream("/responses/$fixture.json")!!.readBytes()
             ex.responseHeaders.add("Content-Type", "application/json")
-            ex.sendResponseHeaders(200, out.size.toLong())
+            ex.sendResponseHeaders(reply?.first ?: 200, out.size.toLong())
             ex.responseBody.use { it.write(out) }
         }
         server.start()
@@ -162,6 +168,151 @@ class PortalTest {
         // the semester's own credits, not the running total the plural field carries
         assertEquals(18.5, results[1].earnedCredits)
         assertEquals(41.0, results[1].cumulativeCredits)
+    }
+
+    @Test
+    fun `default grade semesters remain official only`() = runBlocking {
+        val semesters = portal.gradeCardSemesters()
+        assertEquals(4, semesters.size)
+        assertTrue(semesters.all { it.isGradeCardComplete == true && it.gradeCardSource == "studentgradecard" })
+        assertFalse(seen.containsKey("/studentchoiceprint/getsemestercodelist"))
+        assertEquals(setOf("instituteid"), seen["/studentgradecard/getregistrationList"]!!.keys)
+    }
+
+    @Test
+    fun `partial grade semesters merge choice print and official lists without duplicate codes`() = runBlocking {
+        val semesters = portal.gradeCardSemesters(includePartial = true)
+        assertEquals(listOf("2026ODDSEM", "2026EVESEM", "2025ODDSEM", "2025EVESEM", "2024ODDSEM"),
+            semesters.map { it.code })
+        val partial = semesters.first()
+        assertEquals("REG2026ODD00001", partial.id)
+        assertEquals(false, partial.isGradeCardComplete)
+        assertEquals("studentchoiceprint", partial.gradeCardSource)
+
+        // choice print uses a different id for the same code; prefer the official registration
+        val complete = semesters[1]
+        assertEquals("FAKE56068EADB65B", complete.id)
+        assertEquals(true, complete.isGradeCardComplete)
+        assertEquals("studentgradecard", complete.gradeCardSource)
+        assertTrue(semesters.drop(1).all { it.isGradeCardComplete == true })
+        assertTrue(seen["/studentchoiceprint/getsemestercodelist"]!!.isEmpty())
+    }
+
+    @Test
+    fun `partial semester discovery also matches ids and removes repeated choices`() = runBlocking {
+        replies["/studentchoiceprint/getsemestercodelist"] = 200 to """
+            {"status":{"responseStatus":"Success"},"response":{"registrationcodelist":[
+                {"registrationid":"FAKE56068EADB65B","registrationcode":"ALIAS"},
+                {"registrationid":"PARTIAL","registrationcode":"2026ODDSEM"},
+                {"registrationid":"PARTIAL","registrationcode":"2026ODDSEM"}
+            ]}}
+        """.trimIndent()
+        val semesters = portal.gradeCardSemesters(includePartial = true)
+        assertEquals(5, semesters.size)
+        assertEquals("2026EVESEM", semesters.first().code)
+        assertEquals(true, semesters.first().isGradeCardComplete)
+        assertEquals("PARTIAL", semesters[1].id)
+        assertEquals(false, semesters[1].isGradeCardComplete)
+    }
+
+    @Test
+    fun `partial semesters are discoverable before any official cards exist`() = runBlocking {
+        replies["/studentgradecard/getregistrationList"] = noData
+        val semesters = portal.gradeCardSemesters(includePartial = true)
+        assertEquals(listOf("2026ODDSEM", "2026EVESEM"), semesters.map { it.code })
+        assertTrue(semesters.all { it.isGradeCardComplete == false && it.gradeCardSource == "studentchoiceprint" })
+    }
+
+    @Test
+    fun `no choice semesters still returns official grade cards`() = runBlocking {
+        replies["/studentchoiceprint/getsemestercodelist"] = noData
+        val semesters = portal.gradeCardSemesters(includePartial = true)
+        assertEquals(4, semesters.size)
+        assertTrue(semesters.all { it.isGradeCardComplete == true })
+    }
+
+    @Test
+    fun `no semesters returns an empty grade card list`() = runBlocking {
+        replies["/studentgradecard/getregistrationList"] = noData
+        assertTrue(portal.gradeCardSemesters().isEmpty())
+        assertFalse(seen.containsKey("/studentchoiceprint/getsemestercodelist"))
+        replies["/studentchoiceprint/getsemestercodelist"] = noData
+        assertTrue(portal.gradeCardSemesters(includePartial = true).isEmpty())
+    }
+
+    @Test
+    fun `partial grade card uses the normal endpoint and automatically resolves the program`() = runBlocking {
+        routes["/studentgradecard/showstudentgradecard"] = "gradecard_partial" to false
+        val semester = portal.gradeCardSemesters(includePartial = true).first()
+        val card = portal.gradeCard(semester)
+        val grade = card.entries.single()
+        assertEquals("26B12CS315", grade.code)
+        assertEquals("FUNDAMENTALS OF IOT ANALYTICS", grade.name)
+        assertEquals("A+", grade.grade)
+        assertEquals(10.0, grade.gradePoint)
+        assertEquals(2.0, grade.credits)
+        assertEquals(2.0, grade.earned)
+        assertEquals(20.0, grade.points)
+        assertEquals(5, grade.semester)
+        assertEquals(false, semester.isGradeCardComplete)
+        val body = seen["/studentgradecard/showstudentgradecard"]!!
+        assertEquals(setOf("instituteid", "registrationid", "branchid", "programid"), body.keys)
+        assertEquals("I1", body["instituteid"]!!.jsonPrimitive.content)
+        assertEquals(semester.id, body["registrationid"]!!.jsonPrimitive.content)
+        val program = portal.program()
+        assertEquals(program.branchId, body["branchid"]!!.jsonPrimitive.content)
+        assertEquals(program.programId, body["programid"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `explicit program can be reused for partial grade cards`() = runBlocking {
+        routes["/studentgradecard/showstudentgradecard"] = "gradecard_partial" to false
+        val semester = portal.gradeCardSemesters(includePartial = true).first()
+        val program = portal.program()
+        seen.clear()
+        assertEquals("A+", portal.gradeCard(semester, program).entries.single().grade)
+        assertEquals(setOf("/studentgradecard/showstudentgradecard"), seen.keys)
+    }
+
+    @Test
+    fun `partial candidate with no grades returns an empty card without changing completeness`() = runBlocking {
+        val semester = portal.gradeCardSemesters(includePartial = true).first()
+        val program = portal.program()
+        replies["/studentgradecard/showstudentgradecard"] = noData
+        assertTrue(portal.gradeCard(semester, program).entries.isEmpty())
+        replies["/studentgradecard/showstudentgradecard"] = 200 to """
+            {"status":{"responseStatus":"Success"},"response":{"gradecard":[]}}
+        """.trimIndent()
+        assertTrue(portal.gradeCard(semester, program).entries.isEmpty())
+        assertEquals(false, semester.isGradeCardComplete)
+    }
+
+    @Test
+    fun `partial grade discovery does not hide expired sessions`() = runBlocking {
+        replies["/studentgradecard/getregistrationList"] = 401 to ""
+        assertThrows<PortalException.SessionExpired> { portal.gradeCardSemesters(includePartial = true) }
+        assertFalse(seen.containsKey("/studentchoiceprint/getsemestercodelist"))
+        replies.remove("/studentgradecard/getregistrationList")
+        replies["/studentchoiceprint/getsemestercodelist"] = 401 to ""
+        assertThrows<PortalException.SessionExpired> { portal.gradeCardSemesters(includePartial = true) }
+        Unit
+    }
+
+    @Test
+    fun `grade card fetching does not hide failures other than no data`() = runBlocking {
+        replies["/studentgradecard/showstudentgradecard"] = 417 to """
+            {"status":{"responseStatus":"Failure","errors":["GRADE CARD UNAVAILABLE"]}}
+        """.trimIndent()
+        assertThrows<PortalException.PortalError> { portal.gradeCard(Semester("REG", "2026ODDSEM")) }
+        Unit
+    }
+
+    @Test
+    fun `ordinary semesters have unknown grade card completeness`() = runBlocking {
+        assertNull(Semester("REG", "2026ODDSEM").isGradeCardComplete)
+        val semester = portal.choiceSemesters().first()
+        assertNull(semester.isGradeCardComplete)
+        assertNull(semester.gradeCardSource)
     }
 
     @Test

@@ -12,4 +12,8 @@ public data class Semester(
     /** epoch millis, only the marks list carries these */
     @SerialName("registrationdatefrom") val from: Long? = null,
     @SerialName("registrationdateto") val to: Long? = null,
+    /** true when listed by the official grade-card endpoint, false for a partial candidate, null if unknown */
+    @SerialName("is_grade_card_complete") val isGradeCardComplete: Boolean? = null,
+    /** endpoint used to discover grade-card availability, not a field returned by the portal */
+    @SerialName("grade_card_source") val gradeCardSource: String? = null,
 )
