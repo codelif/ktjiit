@@ -1,0 +1,36 @@
+{
+ "status": {
+  "responseStatus": "Success",
+  "errors": null,
+  "identifier": null
+ },
+ "response": {
+  "clientwiseshowreport": false,
+  "gradecard": [
+   {
+    "branchid": "FAKEBRANCH",
+    "branchcode": "CSE",
+    "gradeid": "FAKEGRADE",
+    "academicyear": "2425",
+    "cgpapoints": 20,
+    "gradepoint": 10,
+    "subjectcode": "26B12CS315",
+    "minorsubject": "N",
+    "subjectid": "FAKESUBJECT",
+    "subjectdesc": "FUNDAMENTALS OF IOT ANALYTICS",
+    "stynumber": 5,
+    "studentid": "FAKESTUDENT",
+    "programcode": "B.T",
+    "earnedcredit": 2,
+    "credits": 2.0,
+    "grade": "A+",
+    "name": "TEST NAME",
+    "sgpapoints": 20,
+    "enrollmentno": "TESTENROLLMENT",
+    "coursecreditpoint": 2,
+    "pointsecured": 20.0,
+    "programid": "FAKEPROGRAM"
+   }
+  ]
+ }
+}

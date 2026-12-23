@@ -129,13 +129,43 @@ public class Portal(public val session: Session, private val transport: Transpor
 
     // grades
 
-    public suspend fun gradeCardSemesters(): List<Semester> = listOrEmpty(emptyList()) {
-        call<RegistrationsResponse>("/studentgradecard/getregistrationList", encrypt = false) { put("instituteid", iid) }.registrations
+    /** officially released grade cards only; use the overload to include partial candidates */
+    public suspend fun gradeCardSemesters(): List<Semester> = gradeCardSemesters(includePartial = false)
+
+    /**
+     * With [includePartial], also includes semesters from choice print that may have unpublished or partial grades.
+     * Matches official semesters by id or code and keeps their ids authoritative, without duplicate semesters.
+     * Choice-print order is preserved, followed by any remaining official semesters.
+     */
+    public suspend fun gradeCardSemesters(includePartial: Boolean): List<Semester> {
+        val complete = listOrEmpty(emptyList()) {
+            call<RegistrationsResponse>("/studentgradecard/getregistrationList", encrypt = false) {
+                put("instituteid", iid)
+            }.registrations
+        }.map { it.copy(isGradeCardComplete = true, gradeCardSource = "studentgradecard") }
+        if (!includePartial) return complete
+
+        val completeById = complete.associateBy { it.id }
+        val completeByCode = complete.filter { it.code.isNotBlank() }.associateBy { it.code }
+        val semesters = linkedMapOf<String, Semester>()
+        for (semester in choiceSemesters()) {
+            val candidate = completeById[semester.id] ?: completeByCode[semester.code]
+                ?: semester.copy(isGradeCardComplete = false, gradeCardSource = "studentchoiceprint")
+            semesters.putIfAbsent(candidate.id, candidate)
+        }
+        for (semester in complete) {
+            semesters.putIfAbsent(semester.id, semester)
+        }
+        return semesters.values.toList()
     }
 
     public suspend fun program(): StudentProgram =
         call<StudentProgramResponse>("/studentgradecard/getstudentinfo", encrypt = false) { put("instituteid", iid) }.studentinfo
 
+    /** fetch available subject grades, including partial cards, resolving program metadata automatically */
+    public suspend fun gradeCard(semester: Semester): GradeCard = gradeCard(semester, program())
+
+    /** no grades published yet is an empty card, not evidence of an officially complete result */
     public suspend fun gradeCard(semester: Semester, program: StudentProgram): GradeCard = listOrEmpty(GradeCard()) {
         call("/studentgradecard/showstudentgradecard", encrypt = false) {
             put("instituteid", iid)
